@@ -16,16 +16,25 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Flutter
+      - name: Setup Flutter (Latest Stable)
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
           channel: 'stable'
 
       - name: Setup Rust & Android Targets
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Cargo & Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-mb-cache-v2
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
@@ -46,30 +55,12 @@ jobs:
           cp mb_src/target/aarch64-linux-android/release/moviebox-tui android/app/src/main/jniLibs/arm64-v8a/libmoviebox.so
           cp mb_src/target/armv7-linux-androideabi/release/moviebox-tui android/app/src/main/jniLibs/armeabi-v7a/libmoviebox.so
 
-      - name: Install Modern Android SDK Build-Tools
-        run: |
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER=$(find "$SDK_ROOT" -name "sdkmanager" -type f 2>/dev/null | head -n 1)
-          if [ -n "$SDKMANAGER" ]; then
-            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;34.0.0"
-          else
-            echo "sdkmanager not found under $SDK_ROOT"
-          fi
-
-      - name: Configure Gradle, Kotlin & SDK Versions
+      - name: Add Dependencies & MinSDK
         run: |
           flutter pub add xterm flutter_pty path_provider
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle || true
           sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle || true
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle.kts || true
-          sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle || true
-          sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 35/g' android/app/build.gradle || true
-          sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle.kts || true
-          sed -i 's/android {/android {\n    buildToolsVersion = "34.0.0"/g' android/app/build.gradle || true
-          sed -i 's/android {/android {\n    buildToolsVersion = "34.0.0"/g' android/app/build.gradle.kts || true
-          sed -i 's/id "org.jetbrains.kotlin.android" version "[^"]*"/id "org.jetbrains.kotlin.android" version "1.9.24"/g' android/settings.gradle || true
-          echo 'android.packagingOptions.jniLibs.useLegacyPackaging = true' >> android/gradle.properties
 
       - name: Write Terminal UI & Launcher Code
         run: |
