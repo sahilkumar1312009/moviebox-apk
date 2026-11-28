@@ -46,13 +46,21 @@ jobs:
           cp mb_src/target/aarch64-linux-android/release/moviebox-tui android/app/src/main/jniLibs/arm64-v8a/libmoviebox.so
           cp mb_src/target/armv7-linux-androideabi/release/moviebox-tui android/app/src/main/jniLibs/armeabi-v7a/libmoviebox.so
 
+      - name: Install Modern Android SDK Build-Tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;34.0.0"
+
       - name: Configure Gradle, Kotlin & SDK Versions
         run: |
           flutter pub add xterm flutter_pty path_provider
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle || true
           sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle || true
-          sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 34/g' android/app/build.gradle || true
-          sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 34/g' android/app/build.gradle || true
+          sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle || true
+          sed -i 's/compileSdkVersion flutter.compileSdkVersion/compileSdkVersion 35/g' android/app/build.gradle || true
+          sed -i 's/compileSdk = flutter.compileSdkVersion/compileSdk = 35/g' android/app/build.gradle.kts || true
+          sed -i 's/android {/android {\n    buildToolsVersion = "34.0.0"/g' android/app/build.gradle || true
+          sed -i 's/android {/android {\n    buildToolsVersion = "34.0.0"/g' android/app/build.gradle.kts || true
           sed -i 's/id "org.jetbrains.kotlin.android" version "[^"]*"/id "org.jetbrains.kotlin.android" version "1.9.24"/g' android/settings.gradle || true
           echo 'android.packagingOptions.jniLibs.useLegacyPackaging = true' >> android/gradle.properties
 
