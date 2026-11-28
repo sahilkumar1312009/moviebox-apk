@@ -34,7 +34,7 @@ jobs:
         run: |
           git clone https://github.com/mesamirh/MovieBox-Tui.git mb_src
           cd mb_src
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../jniLibs build --release
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../jniLibs build --release --bin moviebox-tui
 
       - name: Create Flutter App Structure
         run: |
@@ -49,6 +49,8 @@ jobs:
           flutter pub add xterm flutter_pty path_provider
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle || true
           sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle || true
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle.kts || true
+          echo 'android.packagingOptions.jniLibs.useLegacyPackaging = true' >> android/gradle.properties
 
       - name: Write Terminal UI & Launcher Code
         run: |
@@ -85,8 +87,11 @@ jobs:
             }
 
             Future<void> _startEngine() async {
-              final libDir = await _getNativeLibDir();
-              final binPath = '$libDir/libmoviebox.so';
+              final binPath = await _findBinary();
+              if (binPath == null) {
+                terminal.write('Error: libmoviebox.so not found in nativeLibraryDir.\r\n');
+                return;
+              }
 
               pty = Pty.start(
                 binPath,
@@ -100,13 +105,30 @@ jobs:
               terminal.onOutput = (data) => pty.write(const Utf8Encoder().convert(data));
             }
 
-            Future<String> _getNativeLibDir() async {
-              const channel = MethodChannel('moviebox/native');
-              try {
-                final dir = await channel.invokeMethod<String>('getLibDir');
-                if (dir != null) return dir;
-              } catch (_) {}
-              return '/data/data/com.sahil.moviebox.moviebox_app/lib';
+            Future<String?> _findBinary() async {
+              final candidates = [
+                '/data/app/com.sahil.moviebox.moviebox_app/lib/arm64/libmoviebox.so',
+                '/data/app/com.sahil.moviebox.moviebox_app/lib/arm/libmoviebox.so',
+                '/data/data/com.sahil.moviebox.moviebox_app/lib/libmoviebox.so',
+              ];
+              for (final p in candidates) {
+                if (File(p).existsSync()) return p;
+              }
+              final procMaps = File('/proc/self/maps');
+              if (procMaps.existsSync()) {
+                final lines = procMaps.readAsLinesSync();
+                for (final line in lines) {
+                  if (line.contains('com.sahil.moviebox.moviebox_app') && line.contains('/lib/')) {
+                    final idx = line.indexOf('/');
+                    if (idx != -1) {
+                      final libDir = File(line.substring(idx).trim()).parent.path;
+                      final candidate = '$libDir/libmoviebox.so';
+                      if (File(candidate).existsSync()) return candidate;
+                    }
+                  }
+                }
+              }
+              return null;
             }
 
             @override
