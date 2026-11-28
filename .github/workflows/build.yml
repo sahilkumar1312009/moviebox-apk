@@ -34,7 +34,7 @@ jobs:
             ~/.cargo/git
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-mb-cache-v2
+          key: ${{ runner.os }}-mb-cache-v3
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
@@ -55,13 +55,13 @@ jobs:
           cp mb_src/target/aarch64-linux-android/release/moviebox-tui android/app/src/main/jniLibs/arm64-v8a/libmoviebox.so
           cp mb_src/target/armv7-linux-androideabi/release/moviebox-tui android/app/src/main/jniLibs/armeabi-v7a/libmoviebox.so
 
-      - name: Add Dependencies, MinSDK & Extract Native Libs
+      - name: Add Permissions, Dependencies & MinSDK
         run: |
-          flutter pub add xterm flutter_pty path_provider
+          flutter pub add xterm flutter_pty path_provider video_player http
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle || true
           sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle || true
           sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle.kts || true
-          sed -i 's/<application/<application android:extractNativeLibs="true"/g' android/app/src/main/AndroidManifest.xml
+          sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"\/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"\/>\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"\/>\n    <application android:extractNativeLibs="true" android:usesCleartextTraffic="true"/g' android/app/src/main/AndroidManifest.xml
           sed -i 's/android:label="moviebox_app"/android:label="MovieBox"/g' android/app/src/main/AndroidManifest.xml
           if [ -f android/app/build.gradle.kts ]; then
             sed -i 's/android {/android {\n    packaging { jniLibs { useLegacyPackaging = true } }/g' android/app/build.gradle.kts
@@ -114,33 +114,49 @@ jobs:
           }
           EOF
 
-      - name: Write Terminal UI & Launcher Code
+      - name: Write Complete OTT UI, Player & Downloader Code
         run: |
           cat << 'EOF' > lib/main.dart
+          import 'dart:async';
           import 'dart:convert';
           import 'dart:io';
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
           import 'package:flutter_pty/flutter_pty.dart';
+          import 'package:http/http.dart' as http;
           import 'package:path_provider/path_provider.dart';
+          import 'package:video_player/video_player.dart';
           import 'package:xterm/xterm.dart';
 
           void main() {
-            runApp(const MaterialApp(
+            runApp(MaterialApp(
               debugShowCheckedModeBanner: false,
-              home: MovieBoxScreen(),
+              theme: ThemeData.dark().copyWith(
+                scaffoldBackgroundColor: const Color(0xFF0D0D0F),
+                colorScheme: const ColorScheme.dark(
+                  primary: Color(0xFFE50914),
+                  surface: Color(0xFF16161C),
+                ),
+              ),
+              home: const MovieBoxHome(),
             ));
           }
 
-          class MovieBoxScreen extends StatefulWidget {
-            const MovieBoxScreen({super.key});
+          class MovieBoxHome extends StatefulWidget {
+            const MovieBoxHome({super.key});
             @override
-            State<MovieBoxScreen> createState() => _MovieBoxScreenState();
+            State<MovieBoxHome> createState() => _MovieBoxHomeState();
           }
 
-          class _MovieBoxScreenState extends State<MovieBoxScreen> {
+          class _MovieBoxHomeState extends State<MovieBoxHome> {
             late final Terminal terminal;
             Pty? pty;
+            int _navIndex = 0;
+            double _fontSize = 9.5;
+            bool _isLandscape = false;
+            String? _detectedUrl;
+            final List> _downloads = [];
+            final TextEditingController _urlCtrl = TextEditingController();
 
             @override
             void initState() {
@@ -176,34 +192,243 @@ jobs:
               pty!.output
                   .cast<List<int>>()
                   .transform(const Utf8Decoder(allowMalformed: true))
-                  .listen(terminal.write);
+                  .listen((chunk) {
+                terminal.write(chunk);
+                _scanForStreamUrl(chunk);
+              });
+
               terminal.onOutput = (data) => pty?.write(const Utf8Encoder().convert(data));
+            }
+
+            void _scanForStreamUrl(String text) {
+              final clean = text.replaceAll(RegExp(r'\x1B\[[0-9;]*[A-Za-z]'), '');
+              final match = RegExp(r'https?://[^\s\)\]\x27"]+\.(?:mp4|mkv|m3u8|webm)(?:[^\s\)\]\x27"]*)?', caseSensitive: false)
+                  .firstMatch(clean);
+              if (match != null) {
+                final found = match.group(0)!;
+                if (found != _detectedUrl) {
+                  setState(() {
+                    _detectedUrl = found;
+                    if (_urlCtrl.text.isEmpty) {
+                      _urlCtrl.text = found;
+                    }
+                  });
+                }
+              }
+            }
+
+            void _sendKey(String seq) {
+              pty?.write(const Utf8Encoder().convert(seq));
+            }
+
+            void _toggleOrientation() {
+              setState(() => _isLandscape = !_isLandscape);
+              if (_isLandscape) {
+                SystemChrome.setPreferredOrientations([
+                  DeviceOrientation.landscapeLeft,
+                  DeviceOrientation.landscapeRight,
+                ]);
+              } else {
+                SystemChrome.setPreferredOrientations([
+                  DeviceOrientation.portraitUp,
+                ]);
+              }
+            }
+
+            Future<void> _downloadVideo(String rawUrl) async {
+              final url = rawUrl.trim();
+              if (url.isEmpty || !url.startsWith('http')) {
+                _showSnack('Valid video link daalein');
+                return;
+              }
+
+              final dir = Directory('/storage/emulated/0/Download/MovieBox');
+              if (!await dir.exists()) {
+                await dir.create(recursive: true);
+              }
+
+              final fileName = 'MovieBox_${DateTime.now().millisecondsSinceEpoch}.mp4';
+              final savePath = '${dir.path}/$fileName';
+              final item = {
+                'name': fileName,
+                'path': savePath,
+                'progress': 0.0,
+                'status': 'Downloading...',
+              };
+
+              setState(() {
+                _downloads.insert(0, item);
+                _navIndex = 2;
+              });
+
+              try {
+                final client = http.Client();
+                final req = http.Request('GET', Uri.parse(url));
+                final res = await client.send(req);
+                final total = res.contentLength ?? -1;
+                int received = 0;
+
+                final sink = File(savePath).openWrite();
+                await for (final chunk in res.stream) {
+                  received += chunk.length;
+                  sink.add(chunk);
+                  if (total > 0 && mounted) {
+                    setState(() => item['progress'] = (received / total).clamp(0.0, 1.0));
+                  }
+                }
+                await sink.close();
+                client.close();
+
+                if (mounted) {
+                  setState(() {
+                    item['progress'] = 1.0;
+                    item['status'] = 'Saved in Downloads/MovieBox';
+                  });
+                }
+              } catch (e) {
+                if (mounted) {
+                  setState(() => item['status'] = 'Failed: $e');
+                }
+              }
+            }
+
+            void _openInPlayer(String source, {bool isFile = false}) {
+              Navigator.push(
+                context,
+                MaterialPageRoute(
+                  builder: (_) => BuiltInPlayerScreen(source: source, isFile: isFile),
+                ),
+              );
+            }
+
+            void _showSnack(String msg) {
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
             }
 
             @override
             void dispose() {
               pty?.kill();
+              _urlCtrl.dispose();
+              SystemChrome.setPreferredOrientations(DeviceOrientation.values);
               super.dispose();
             }
 
             @override
             Widget build(BuildContext context) {
               return Scaffold(
-                backgroundColor: Colors.black,
-                body: SafeArea(
-                  child: Column(
+                appBar: AppBar(
+                  backgroundColor: const Color(0xFF141418),
+                  elevation: 0,
+                  toolbarHeight: 50,
+                  title: const Row(
                     children: [
-                      Expanded(
-                        child: TerminalView(
-                          terminal,
-                          autofocus: true,
-                          backgroundOpacity: 1.0,
-                        ),
+                      Icon(Icons.play_circle_filled, color: Color(0xFFE50914), size: 22),
+                      SizedBox(width: 8),
+                      Text('MovieBox', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
+                    ],
+                  ),
+                  actions: [
+                    if (_detectedUrl != null)
+                      IconButton(
+                        tooltip: 'Play Detected Stream',
+                        icon: const Icon(Icons.smart_display, color: Color(0xFFE50914)),
+                        onPressed: () => _openInPlayer(_detectedUrl!, isFile: false),
                       ),
-                      _quickKeys(),
+                    IconButton(
+                      tooltip: 'Zoom Out',
+                      icon: const Icon(Icons.text_decrease, size: 19),
+                      onPressed: () => setState(() => _fontSize = (_fontSize - 1).clamp(6.0, 18.0)),
+                    ),
+                    IconButton(
+                      tooltip: 'Zoom In',
+                      icon: const Icon(Icons.text_increase, size: 19),
+                      onPressed: () => setState(() => _fontSize = (_fontSize + 1).clamp(6.0, 18.0)),
+                    ),
+                    IconButton(
+                      tooltip: 'Rotate',
+                      icon: const Icon(Icons.screen_rotation, size: 19),
+                      onPressed: _toggleOrientation,
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8.0, top: 8.0, bottom: 8.0),
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFE50914),
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                        ),
+                        onPressed: () {
+                          setState(() => _navIndex = 0);
+                          _sendKey('\x10');
+                        },
+                        icon: const Icon(Icons.dns, size: 15),
+                        label: const Text('Provider', style: TextStyle(fontSize: 12)),
+                      ),
+                    ),
+                  ],
+                ),
+                body: SafeArea(
+                  child: IndexedStack(
+                    index: _navIndex,
+                    children: [
+                      _buildBrowseTab(),
+                      _buildPlayerTab(),
+                      _buildDownloadsTab(),
                     ],
                   ),
                 ),
+                bottomNavigationBar: BottomNavigationBar(
+                  currentIndex: _navIndex,
+                  backgroundColor: const Color(0xFF141418),
+                  selectedItemColor: const Color(0xFFE50914),
+                  unselectedItemColor: Colors.grey,
+                  onTap: (idx) => setState(() => _navIndex = idx),
+                  items: const [
+                    BottomNavigationBarItem(icon: Icon(Icons.movie_filter), label: 'Browse'),
+                    BottomNavigationBarItem(icon: Icon(Icons.play_arrow), label: 'Player'),
+                    BottomNavigationBarItem(icon: Icon(Icons.download), label: 'Downloads'),
+                  ],
+                ),
+              );
+            }
+
+            Widget _buildBrowseTab() {
+              return Column(
+                children: [
+                  if (_detectedUrl != null)
+                    Container(
+                      color: const Color(0xFF1E1417),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.link, color: Color(0xFFE50914), size: 16),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              _detectedUrl!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11, color: Colors.white70),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () => _openInPlayer(_detectedUrl!, isFile: false),
+                            child: const Text('Play', style: TextStyle(color: Color(0xFFE50914))),
+                          ),
+                        ],
+                      ),
+                    ),
+                  Expanded(
+                    child: TerminalView(
+                      terminal,
+                      autofocus: true,
+                      backgroundOpacity: 1.0,
+                      textStyle: TerminalStyle(fontSize: _fontSize),
+                    ),
+                  ),
+                  _quickKeys(),
+                ],
               );
             }
 
@@ -213,20 +438,203 @@ jobs:
                 {'label': '↓', 'seq': '\x1b[B'},
                 {'label': 'Enter', 'seq': '\r'},
                 {'label': 'Esc', 'seq': '\x1b'},
-                {'label': 'Ctrl+P', 'seq': '\x10'},
-                {'label': 'q', 'seq': 'q'},
+                {'label': 'Download', 'seq': 'd'},
+                {'label': 'Quit', 'seq': 'q'},
               ];
               return Container(
-                color: Colors.grey[900],
-                height: 42,
+                color: const Color(0xFF141418),
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: keys.map((k) {
-                    return TextButton(
-                      onPressed: () => pty?.write(const Utf8Encoder().convert(k['seq']!)),
-                      child: Text(k['label']!, style: const TextStyle(color: Colors.white, fontSize: 13)),
+                    final isAction = k['label'] == 'Enter' || k['label'] == 'Download';
+                    return InkWell(
+                      onTap: () => _sendKey(k['seq']!),
+                      borderRadius: BorderRadius.circular(6),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: isAction ? const Color(0xFFE50914).withOpacity(0.2) : const Color(0xFF23232A),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: isAction ? const Color(0xFFE50914) : Colors.transparent,
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Text(
+                          k['label']!,
+                          style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500),
+                        ),
+                      ),
                     );
                   }).toList(),
+                ),
+              );
+            }
+
+            Widget _buildPlayerTab() {
+              return Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Text('Stream / Video Link Player', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _urlCtrl,
+                      decoration: InputDecoration(
+                        hintText: 'Paste MP4 / M3U8 stream URL here...',
+                        filled: true,
+                        fillColor: const Color(0xFF16161C),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFFE50914),
+                              padding: const EdgeInsets.symmetric(vertical: 12),
+                            ),
+                            onPressed: () => _openInPlayer(_urlCtrl.text, isFile: false),
+                            icon: const Icon(Icons.play_circle),
+                            label: const Text('Play Video'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 12)),
+                            onPressed: () => _downloadVideo(_urlCtrl.text),
+                            icon: const Icon(Icons.download),
+                            label: const Text('Download'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            Widget _buildDownloadsTab() {
+              return ListView.builder(
+                padding: const EdgeInsets.all(12),
+                itemCount: _downloads.length,
+                itemBuilder: (context, i) {
+                  final item = _downloads[i];
+                  final double prog = (item['progress'] as double?) ?? 0.0;
+                  final bool done = prog >= 1.0;
+                  return Card(
+                    color: const Color(0xFF16161C),
+                    margin: const EdgeInsets.only(bottom: 10),
+                    child: ListTile(
+                      title: Text(item['name'], maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const SizedBox(height: 4),
+                          Text(item['status'], style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                          const SizedBox(height: 6),
+                          LinearProgressIndicator(value: prog, color: const Color(0xFFE50914)),
+                        ],
+                      ),
+                      trailing: done
+                          ? IconButton(
+                              icon: const Icon(Icons.play_arrow, color: Color(0xFFE50914)),
+                              onPressed: () => _openInPlayer(item['path'], isFile: true),
+                            )
+                          : null,
+                    ),
+                  );
+                },
+              );
+            }
+          }
+
+          class BuiltInPlayerScreen extends StatefulWidget {
+            final String source;
+            final bool isFile;
+            const BuiltInPlayerScreen({super.key, required this.source, required this.isFile});
+
+            @override
+            State<BuiltInPlayerScreen> createState() => _BuiltInPlayerScreenState();
+          }
+
+          class _BuiltInPlayerScreenState extends State<BuiltInPlayerScreen> {
+            late VideoPlayerController _controller;
+            bool _ready = false;
+            String? _err;
+
+            @override
+            void initState() {
+              super.initState();
+              _controller = widget.isFile
+                  ? VideoPlayerController.file(File(widget.source))
+                  : VideoPlayerController.networkUrl(Uri.parse(widget.source));
+              _controller.initialize().then((_) {
+                if (mounted) {
+                  setState(() => _ready = true);
+                  _controller.play();
+                }
+              }).catchError((e) {
+                if (mounted) setState(() => _err = e.toString());
+              });
+            }
+
+            @override
+            void dispose() {
+              _controller.dispose();
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                backgroundColor: Colors.black,
+                appBar: AppBar(backgroundColor: Colors.black, title: const Text('MovieBox Player')),
+                body: Center(
+                  child: _err != null
+                      ? Text('Player Error: $_err', style: const TextStyle(color: Colors.red))
+                      : _ready
+                          ? Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                AspectRatio(
+                                  aspectRatio: _controller.value.aspectRatio,
+                                  child: VideoPlayer(_controller),
+                                ),
+                                VideoProgressIndicator(_controller, allowScrubbing: true),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    IconButton(
+                                      icon: const Icon(Icons.replay_10, color: Colors.white),
+                                      onPressed: () => _controller.seekTo(_controller.value.position - const Duration(seconds: 10)),
+                                    ),
+                                    IconButton(
+                                      icon: Icon(
+                                        _controller.value.isPlaying ? Icons.pause : Icons.play_arrow,
+                                        color: const Color(0xFFE50914),
+                                        size: 36,
+                                      ),
+                                      onPressed: () {
+                                        setState(() {
+                                          _controller.value.isPlaying ? _controller.pause() : _controller.play();
+                                        });
+                                      },
+                                    ),
+                                    IconButton(
+                                      icon: const Icon(Icons.forward_10, color: Colors.white),
+                                      onPressed: () => _controller.seekTo(_controller.value.position + const Duration(seconds: 10)),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            )
+                          : const CircularProgressIndicator(color: Color(0xFFE50914)),
                 ),
               );
             }
