@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build MovieBox TUI APK
 
 on:
   workflow_dispatch:
@@ -22,18 +22,153 @@ jobs:
           flutter-version: '3.24.0'
           channel: 'stable'
 
-      - name: Create starter Flutter app
-        run: |
-          flutter create . --org com.example.moviebox --project-name moviebox_app
+      - name: Setup Rust & Android Targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
-      - name: Build split APKs
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Clone and Build MovieBox-TUI for Android
         run: |
-          flutter clean
+          git clone https://github.com/mesamirh/MovieBox-Tui.git mb_src
+          cd mb_src
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../jniLibs build --release
+
+      - name: Create Flutter App Structure
+        run: |
+          flutter create . --org com.sahil.moviebox --project-name moviebox_app
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/jniLibs/armeabi-v7a
+          cp jniLibs/arm64-v8a/moviebox-tui android/app/src/main/jniLibs/arm64-v8a/libmoviebox.so
+          cp jniLibs/armeabi-v7a/moviebox-tui android/app/src/main/jniLibs/armeabi-v7a/libmoviebox.so
+
+      - name: Configure Gradle for Legacy Packaging & Dependencies
+        run: |
+          flutter pub add xterm flutter_pty path_provider
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 21/g' android/app/build.gradle || true
+          sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle || true
+
+      - name: Write Terminal UI & Launcher Code
+        run: |
+          cat << 'EOF' > lib/main.dart
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:flutter_pty/flutter_pty.dart';
+          import 'package:xterm/xterm.dart';
+
+          void main() {
+            runApp(const MaterialApp(
+              debugShowCheckedModeBanner: false,
+              home: MovieBoxScreen(),
+            ));
+          }
+
+          class MovieBoxScreen extends StatefulWidget {
+            const MovieBoxScreen({super.key});
+            @override
+            State<MovieBoxScreen> createState() => _MovieBoxScreenState();
+          }
+
+          class _MovieBoxScreenState extends State<MovieBoxScreen> {
+            late final Terminal terminal;
+            late final Pty pty;
+
+            @override
+            void initState() {
+              super.initState();
+              terminal = Terminal(maxLines: 5000);
+              _startEngine();
+            }
+
+            Future<void> _startEngine() async {
+              final libDir = await _getNativeLibDir();
+              final binPath = '$libDir/libmoviebox.so';
+
+              pty = Pty.start(
+                binPath,
+                environment: {
+                  'TERM': 'xterm-256color',
+                  'HOME': '/data/data/com.sahil.moviebox.moviebox_app/files',
+                },
+              );
+
+              pty.output.cast<List<int>>().transform(const Utf8Decoder(allowMalformed: true)).listen(terminal.write);
+              terminal.onOutput = (data) => pty.write(const Utf8Encoder().convert(data));
+            }
+
+            Future<String> _getNativeLibDir() async {
+              const channel = MethodChannel('moviebox/native');
+              try {
+                final dir = await channel.invokeMethod<String>('getLibDir');
+                if (dir != null) return dir;
+              } catch (_) {}
+              return '/data/data/com.sahil.moviebox.moviebox_app/lib';
+            }
+
+            @override
+            void dispose() {
+              pty.kill();
+              super.dispose();
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                backgroundColor: Colors.black,
+                body: SafeArea(
+                  child: Column(
+                    children: [
+                      Expanded(
+                        child: TerminalView(
+                          terminal,
+                          autofocus: true,
+                          backgroundOpacity: 1.0,
+                        ),
+                      ),
+                      _quickKeys(),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _quickKeys() {
+              final keys = [
+                {'label': '↑', 'seq': '\x1b[A'},
+                {'label': '↓', 'seq': '\x1b[B'},
+                {'label': 'Enter', 'seq': '\r'},
+                {'label': 'Esc', 'seq': '\x1b'},
+                {'label': 'Ctrl+P', 'seq': '\x10'},
+                {'label': 'q', 'seq': 'q'},
+              ];
+              return Container(
+                color: Colors.grey[900],
+                height: 42,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: keys.map((k) {
+                    return TextButton(
+                      onPressed: () => pty.write(const Utf8Encoder().convert(k['seq']!)),
+                      child: Text(k['label']!, style: const TextStyle(color: Colors.white, fontSize: 13)),
+                    );
+                  }).toList(),
+                ),
+              );
+            }
+          }
+          EOF
+
+      - name: Build Split APKs
+        run: |
           flutter pub get
           flutter build apk --release --split-per-abi --no-tree-shake-icons
 
-      - name: Upload APKs
+      - name: Upload Final MovieBox APKs
         uses: actions/upload-artifact@v4
         with:
-          name: moviebox-apks
+          name: MovieBox-Android-APKs
           path: build/app/outputs/flutter-apk/*.apk
