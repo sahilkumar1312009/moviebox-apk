@@ -34,15 +34,17 @@ jobs:
         run: |
           git clone https://github.com/mesamirh/MovieBox-Tui.git mb_src
           cd mb_src
-          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../jniLibs build --release --bin moviebox-tui
+          cargo ndk -t arm64-v8a -t armeabi-v7a build --release --bin moviebox-tui || true
+          ls -lh target/aarch64-linux-android/release/moviebox-tui
+          ls -lh target/armv7-linux-androideabi/release/moviebox-tui
 
       - name: Create Flutter App Structure
         run: |
           flutter create . --org com.sahil.moviebox --project-name moviebox_app
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           mkdir -p android/app/src/main/jniLibs/armeabi-v7a
-          cp jniLibs/arm64-v8a/moviebox-tui android/app/src/main/jniLibs/arm64-v8a/libmoviebox.so
-          cp jniLibs/armeabi-v7a/moviebox-tui android/app/src/main/jniLibs/armeabi-v7a/libmoviebox.so
+          cp mb_src/target/aarch64-linux-android/release/moviebox-tui android/app/src/main/jniLibs/arm64-v8a/libmoviebox.so
+          cp mb_src/target/armv7-linux-androideabi/release/moviebox-tui android/app/src/main/jniLibs/armeabi-v7a/libmoviebox.so
 
       - name: Configure Gradle for Legacy Packaging & Dependencies
         run: |
@@ -58,7 +60,6 @@ jobs:
           import 'dart:convert';
           import 'dart:io';
           import 'package:flutter/material.dart';
-          import 'package:flutter/services.dart';
           import 'package:flutter_pty/flutter_pty.dart';
           import 'package:xterm/xterm.dart';
 
@@ -89,7 +90,7 @@ jobs:
             Future<void> _startEngine() async {
               final binPath = await _findBinary();
               if (binPath == null) {
-                terminal.write('Error: libmoviebox.so not found in nativeLibraryDir.\r\n');
+                terminal.write('Error: libmoviebox.so not found.\r\n');
                 return;
               }
 
@@ -106,18 +107,9 @@ jobs:
             }
 
             Future<String?> _findBinary() async {
-              final candidates = [
-                '/data/app/com.sahil.moviebox.moviebox_app/lib/arm64/libmoviebox.so',
-                '/data/app/com.sahil.moviebox.moviebox_app/lib/arm/libmoviebox.so',
-                '/data/data/com.sahil.moviebox.moviebox_app/lib/libmoviebox.so',
-              ];
-              for (final p in candidates) {
-                if (File(p).existsSync()) return p;
-              }
               final procMaps = File('/proc/self/maps');
               if (procMaps.existsSync()) {
-                final lines = procMaps.readAsLinesSync();
-                for (final line in lines) {
+                for (final line in procMaps.readAsLinesSync()) {
                   if (line.contains('com.sahil.moviebox.moviebox_app') && line.contains('/lib/')) {
                     final idx = line.indexOf('/');
                     if (idx != -1) {
