@@ -23,11 +23,11 @@ class _OttMovieBoxAppState extends State<OttMovieBoxApp> {
   String _selectedCategory = 'All';
   String _currentProvider = 'Default';
   String? _detectedUrl;
-  final List> _downloads = [];
+  final List<Map<String, dynamic>> _downloads = [];
   final TextEditingController _searchCtrl = TextEditingController();
   final TextEditingController _streamUrlCtrl = TextEditingController();
 
-  final List> _featuredCatalog = [
+  final List<Map<String, String>> _featuredCatalog = [
     {
       'title': 'Trending Action & Sci-Fi',
       'tag': 'Movies',
