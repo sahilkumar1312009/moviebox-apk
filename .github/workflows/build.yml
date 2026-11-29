@@ -34,7 +34,7 @@ jobs:
             ~/.cargo/git
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-mb-cache-v3
+          key: ${{ runner.os }}-mb-cache-v4
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
@@ -114,10 +114,10 @@ jobs:
           }
           EOF
 
-      - name: Write Complete OTT UI, Player & Downloader Code
+      - name: Write OTT Streaming UI, Player & Downloader Code
         run: |
-          cat << 'EOF' > lib/main.dart
-          import 'dart:async';
+          python3 - << 'PYEOF'
+          code = r'''import 'dart:async';
           import 'dart:convert';
           import 'dart:io';
           import 'package:flutter/material.dart';
@@ -132,31 +132,55 @@ jobs:
             runApp(MaterialApp(
               debugShowCheckedModeBanner: false,
               theme: ThemeData.dark().copyWith(
-                scaffoldBackgroundColor: const Color(0xFF0D0D0F),
+                scaffoldBackgroundColor: const Color(0xFF0A0A0C),
                 colorScheme: const ColorScheme.dark(
                   primary: Color(0xFFE50914),
-                  surface: Color(0xFF16161C),
+                  secondary: Color(0xFFFF6B00),
+                  surface: Color(0xFF14141A),
                 ),
               ),
-              home: const MovieBoxHome(),
+              home: const OttMovieBoxApp(),
             ));
           }
 
-          class MovieBoxHome extends StatefulWidget {
-            const MovieBoxHome({super.key});
+          class OttMovieBoxApp extends StatefulWidget {
+            const OttMovieBoxApp({super.key});
             @override
-            State<MovieBoxHome> createState() => _MovieBoxHomeState();
+            State<OttMovieBoxApp> createState() => _OttMovieBoxAppState();
           }
 
-          class _MovieBoxHomeState extends State<MovieBoxHome> {
+          class _OttMovieBoxAppState extends State<OttMovieBoxApp> {
             late final Terminal terminal;
             Pty? pty;
-            int _navIndex = 0;
-            double _fontSize = 9.5;
-            bool _isLandscape = false;
+            int _tabIndex = 0;
+            bool _showRawEngine = false;
+            String _selectedCategory = 'All';
+            String _currentProvider = 'Default';
             String? _detectedUrl;
             final List> _downloads = [];
-            final TextEditingController _urlCtrl = TextEditingController();
+            final TextEditingController _searchCtrl = TextEditingController();
+            final TextEditingController _streamUrlCtrl = TextEditingController();
+
+            final List> _featuredCatalog = [
+              {
+                'title': 'Trending Action & Sci-Fi',
+                'tag': 'Movies',
+                'badge': 'HD • OTT',
+                'desc': 'Search & stream latest blockbusters via MovieBox engine or paste stream URL.',
+              },
+              {
+                'title': 'Binge Series & Thrillers',
+                'tag': 'Series',
+                'badge': 'TOP PICK',
+                'desc': 'Switch providers anytime from the search bar corner and download episodes.',
+              },
+              {
+                'title': 'Anime & Dubbed Specials',
+                'tag': 'Anime',
+                'badge': 'CRUNCHY / SUB',
+                'desc': 'Fast playback in built-in player with 10s skip and offline download queue.',
+              },
+            ];
 
             @override
             void initState() {
@@ -170,16 +194,9 @@ jobs:
               final libDir = await channel.invokeMethod<String>('getLibDir');
               final appDir = await getApplicationDocumentsDirectory();
 
-              if (libDir == null) {
-                terminal.write('Error: Could not get nativeLibraryDir.\r\n');
-                return;
-              }
-
+              if (libDir == null || libDir.isEmpty) return;
               final binPath = '$libDir/libmoviebox.so';
-              if (!File(binPath).existsSync()) {
-                terminal.write('Error: Binary not found at $binPath\r\n');
-                return;
-              }
+              if (!File(binPath).existsSync()) return;
 
               pty = Pty.start(
                 binPath,
@@ -194,216 +211,307 @@ jobs:
                   .transform(const Utf8Decoder(allowMalformed: true))
                   .listen((chunk) {
                 terminal.write(chunk);
-                _scanForStreamUrl(chunk);
+                _scanStreamUrl(chunk);
               });
 
               terminal.onOutput = (data) => pty?.write(const Utf8Encoder().convert(data));
             }
 
-            void _scanForStreamUrl(String text) {
-              final clean = text.replaceAll(RegExp(r'\x1B\[[0-9;]*[A-Za-z]'), '');
-              final match = RegExp(r'https?://[^\s\)\]\x27"]+\.(?:mp4|mkv|m3u8|webm)(?:[^\s\)\]\x27"]*)?', caseSensitive: false)
-                  .firstMatch(clean);
+            void _scanStreamUrl(String raw) {
+              final clean = raw.replaceAll(RegExp(r'\x1B\[[0-9;]*[A-Za-z]'), '');
+              final match = RegExp(
+                r'https?://[^\s\)\]\x27"]+\.(?:mp4|mkv|m3u8|webm)(?:[^\s\)\]\x27"]*)?',
+                caseSensitive: false,
+              ).firstMatch(clean);
               if (match != null) {
-                final found = match.group(0)!;
-                if (found != _detectedUrl) {
+                final url = match.group(0)!;
+                if (url != _detectedUrl && mounted) {
                   setState(() {
-                    _detectedUrl = found;
-                    if (_urlCtrl.text.isEmpty) {
-                      _urlCtrl.text = found;
+                    _detectedUrl = url;
+                    if (_streamUrlCtrl.text.isEmpty) {
+                      _streamUrlCtrl.text = url;
                     }
                   });
                 }
               }
             }
 
-            void _sendKey(String seq) {
+            void _sendRaw(String seq) {
               pty?.write(const Utf8Encoder().convert(seq));
             }
 
-            void _toggleOrientation() {
-              setState(() => _isLandscape = !_isLandscape);
-              if (_isLandscape) {
-                SystemChrome.setPreferredOrientations([
-                  DeviceOrientation.landscapeLeft,
-                  DeviceOrientation.landscapeRight,
-                ]);
-              } else {
-                SystemChrome.setPreferredOrientations([
-                  DeviceOrientation.portraitUp,
-                ]);
-              }
+            void _triggerSearch(String query) {
+              final q = query.trim();
+              if (q.isEmpty) return;
+              setState(() => _showRawEngine = true);
+              _sendRaw('\x1b');
+              Future.delayed(const Duration(milliseconds: 150), () {
+                _sendRaw('$q\r');
+              });
             }
 
-            Future<void> _downloadVideo(String rawUrl) async {
+            void _triggerChangeProvider() {
+              setState(() {
+                _tabIndex = 0;
+                _showRawEngine = true;
+                _currentProvider = _currentProvider == 'Default' ? 'Switched' : 'Default';
+              });
+              _sendRaw('\x10');
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('Provider switcher triggered (Ctrl+P)')),
+              );
+            }
+
+            Future<void> _startDownload(String rawUrl, {String? customTitle}) async {
               final url = rawUrl.trim();
               if (url.isEmpty || !url.startsWith('http')) {
-                _showSnack('Valid video link daalein');
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Stream link nahi mila—pehle video URL paste ya detect karein')),
+                );
                 return;
               }
 
-              final dir = Directory('/storage/emulated/0/Download/MovieBox');
-              if (!await dir.exists()) {
-                await dir.create(recursive: true);
+              final saveDir = Directory('/storage/emulated/0/Download/MovieBox');
+              if (!await saveDir.exists()) {
+                await saveDir.create(recursive: true);
               }
 
-              final fileName = 'MovieBox_${DateTime.now().millisecondsSinceEpoch}.mp4';
-              final savePath = '${dir.path}/$fileName';
-              final item = {
-                'name': fileName,
-                'path': savePath,
+              final safeName = (customTitle ?? 'MovieBox_${DateTime.now().millisecondsSinceEpoch}')
+                  .replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+              final filePath = '${saveDir.path}/$safeName.mp4';
+
+              final entry = <String, dynamic>{
+                'name': '$safeName.mp4',
+                'path': filePath,
                 'progress': 0.0,
-                'status': 'Downloading...',
+                'status': 'Starting download...',
               };
 
               setState(() {
-                _downloads.insert(0, item);
-                _navIndex = 2;
+                _downloads.insert(0, entry);
+                _tabIndex = 2;
               });
 
               try {
                 final client = http.Client();
-                final req = http.Request('GET', Uri.parse(url));
-                final res = await client.send(req);
-                final total = res.contentLength ?? -1;
+                final request = http.Request('GET', Uri.parse(url));
+                final response = await client.send(request);
+                final totalBytes = response.contentLength ?? -1;
                 int received = 0;
 
-                final sink = File(savePath).openWrite();
-                await for (final chunk in res.stream) {
+                final fileSink = File(filePath).openWrite();
+                await for (final chunk in response.stream) {
                   received += chunk.length;
-                  sink.add(chunk);
-                  if (total > 0 && mounted) {
-                    setState(() => item['progress'] = (received / total).clamp(0.0, 1.0));
+                  fileSink.add(chunk);
+                  if (totalBytes > 0 && mounted) {
+                    setState(() {
+                      entry['progress'] = (received / totalBytes).clamp(0.0, 1.0);
+                      entry['status'] = 'Downloading ${(entry['progress'] * 100).toStringAsFixed(0)}%';
+                    });
                   }
                 }
-                await sink.close();
+                await fileSink.close();
                 client.close();
 
                 if (mounted) {
                   setState(() {
-                    item['progress'] = 1.0;
-                    item['status'] = 'Saved in Downloads/MovieBox';
+                    entry['progress'] = 1.0;
+                    entry['status'] = 'Completed • Saved in Downloads/MovieBox';
                   });
                 }
               } catch (e) {
                 if (mounted) {
-                  setState(() => item['status'] = 'Failed: $e');
+                  setState(() {
+                    entry['status'] = 'Error: $e';
+                  });
                 }
               }
             }
 
-            void _openInPlayer(String source, {bool isFile = false}) {
+            void _openPlayer(String source, {required bool isFile, String title = 'MovieBox Player'}) {
+              if (source.trim().isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Koi video URL ya file select karein')),
+                );
+                return;
+              }
               Navigator.push(
                 context,
                 MaterialPageRoute(
-                  builder: (_) => BuiltInPlayerScreen(source: source, isFile: isFile),
+                  builder: (_) => OttVideoPlayerPage(source: source.trim(), isFile: isFile, title: title),
                 ),
               );
-            }
-
-            void _showSnack(String msg) {
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
             }
 
             @override
             void dispose() {
               pty?.kill();
-              _urlCtrl.dispose();
-              SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+              _searchCtrl.dispose();
+              _streamUrlCtrl.dispose();
               super.dispose();
             }
 
             @override
             Widget build(BuildContext context) {
               return Scaffold(
-                appBar: AppBar(
-                  backgroundColor: const Color(0xFF141418),
-                  elevation: 0,
-                  toolbarHeight: 50,
-                  title: const Row(
-                    children: [
-                      Icon(Icons.play_circle_filled, color: Color(0xFFE50914), size: 22),
-                      SizedBox(width: 8),
-                      Text('MovieBox', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
-                    ],
-                  ),
-                  actions: [
-                    if (_detectedUrl != null)
-                      IconButton(
-                        tooltip: 'Play Detected Stream',
-                        icon: const Icon(Icons.smart_display, color: Color(0xFFE50914)),
-                        onPressed: () => _openInPlayer(_detectedUrl!, isFile: false),
-                      ),
-                    IconButton(
-                      tooltip: 'Zoom Out',
-                      icon: const Icon(Icons.text_decrease, size: 19),
-                      onPressed: () => setState(() => _fontSize = (_fontSize - 1).clamp(6.0, 18.0)),
-                    ),
-                    IconButton(
-                      tooltip: 'Zoom In',
-                      icon: const Icon(Icons.text_increase, size: 19),
-                      onPressed: () => setState(() => _fontSize = (_fontSize + 1).clamp(6.0, 18.0)),
-                    ),
-                    IconButton(
-                      tooltip: 'Rotate',
-                      icon: const Icon(Icons.screen_rotation, size: 19),
-                      onPressed: _toggleOrientation,
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(right: 8.0, top: 8.0, bottom: 8.0),
-                      child: ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFFE50914),
-                          foregroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-                        ),
-                        onPressed: () {
-                          setState(() => _navIndex = 0);
-                          _sendKey('\x10');
-                        },
-                        icon: const Icon(Icons.dns, size: 15),
-                        label: const Text('Provider', style: TextStyle(fontSize: 12)),
-                      ),
-                    ),
-                  ],
-                ),
                 body: SafeArea(
                   child: IndexedStack(
-                    index: _navIndex,
+                    index: _tabIndex,
                     children: [
-                      _buildBrowseTab(),
-                      _buildPlayerTab(),
+                      _buildHomeOttTab(),
+                      _buildPlayerHubTab(),
                       _buildDownloadsTab(),
                     ],
                   ),
                 ),
-                bottomNavigationBar: BottomNavigationBar(
-                  currentIndex: _navIndex,
-                  backgroundColor: const Color(0xFF141418),
-                  selectedItemColor: const Color(0xFFE50914),
-                  unselectedItemColor: Colors.grey,
-                  onTap: (idx) => setState(() => _navIndex = idx),
-                  items: const [
-                    BottomNavigationBarItem(icon: Icon(Icons.movie_filter), label: 'Browse'),
-                    BottomNavigationBarItem(icon: Icon(Icons.play_arrow), label: 'Player'),
-                    BottomNavigationBarItem(icon: Icon(Icons.download), label: 'Downloads'),
+                bottomNavigationBar: NavigationBar(
+                  selectedIndex: _tabIndex,
+                  backgroundColor: const Color(0xFF121218),
+                  indicatorColor: const Color(0xFFE50914).withOpacity(0.22),
+                  onDestinationSelected: (i) => setState(() => _tabIndex = i),
+                  destinations: const [
+                    NavigationDestination(icon: Icon(Icons.home_filled), label: 'Home'),
+                    NavigationDestination(icon: Icon(Icons.play_circle_fill), label: 'Player'),
+                    NavigationDestination(icon: Icon(Icons.download_for_offline), label: 'Downloads'),
                   ],
                 ),
               );
             }
 
-            Widget _buildBrowseTab() {
+            Widget _buildHomeOttTab() {
+              final categories = ['All', 'Movies', 'Series', 'Anime'];
               return Column(
                 children: [
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Color(0xFF1D0C10), Color(0xFF0A0A0C)],
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(6),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFE50914),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Icon(Icons.play_arrow, color: Colors.white, size: 18),
+                            ),
+                            const SizedBox(width: 8),
+                            const Text(
+                              'MOVIEBOX',
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w900,
+                                letterSpacing: 1.4,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const Spacer(),
+                            OutlinedButton.icon(
+                              onPressed: () => setState(() => _showRawEngine = !_showRawEngine),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white70,
+                                side: const BorderSide(color: Colors.white24),
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                              ),
+                              icon: Icon(_showRawEngine ? Icons.grid_view : Icons.terminal, size: 15),
+                              label: Text(_showRawEngine ? 'OTT View' : 'Engine', style: const TextStyle(fontSize: 11)),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Container(
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF181820),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Row(
+                            children: [
+                              const SizedBox(width: 12),
+                              const Icon(Icons.search, color: Colors.white54, size: 20),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: TextField(
+                                  controller: _searchCtrl,
+                                  textInputAction: TextInputAction.search,
+                                  onSubmitted: _triggerSearch,
+                                  decoration: const InputDecoration(
+                                    hintText: 'Search movies, series, anime...',
+                                    hintStyle: TextStyle(color: Colors.white38, fontSize: 13),
+                                    border: InputBorder.none,
+                                  ),
+                                ),
+                              ),
+                              InkWell(
+                                onTap: _triggerChangeProvider,
+                                borderRadius: BorderRadius.circular(12),
+                                child: Container(
+                                  margin: const EdgeInsets.all(4),
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFE50914),
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.swap_horiz, size: 16, color: Colors.white),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        _currentProvider == 'Default' ? 'Provider' : _currentProvider,
+                                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.white),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          height: 32,
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            itemCount: categories.length,
+                            separatorBuilder: (_, __) => const SizedBox(width: 8),
+                            itemBuilder: (context, idx) {
+                              final cat = categories[idx];
+                              final selected = _selectedCategory == cat;
+                              return ChoiceChip(
+                                label: Text(cat, style: TextStyle(fontSize: 12, color: selected ? Colors.white : Colors.white70)),
+                                selected: selected,
+                                selectedColor: const Color(0xFFE50914),
+                                backgroundColor: const Color(0xFF181820),
+                                onSelected: (_) => setState(() => _selectedCategory = cat),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                   if (_detectedUrl != null)
                     Container(
-                      color: const Color(0xFF1E1417),
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1A1418),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFE50914).withOpacity(0.5)),
+                      ),
                       child: Row(
                         children: [
-                          const Icon(Icons.link, color: Color(0xFFE50914), size: 16),
-                          const SizedBox(width: 6),
+                          const Icon(Icons.live_tv, color: Color(0xFFE50914), size: 18),
+                          const SizedBox(width: 8),
                           Expanded(
                             child: Text(
                               _detectedUrl!,
@@ -412,102 +520,234 @@ jobs:
                               style: const TextStyle(fontSize: 11, color: Colors.white70),
                             ),
                           ),
-                          TextButton(
-                            onPressed: () => _openInPlayer(_detectedUrl!, isFile: false),
-                            child: const Text('Play', style: TextStyle(color: Color(0xFFE50914))),
+                          IconButton(
+                            icon: const Icon(Icons.play_arrow, color: Colors.white),
+                            onPressed: () => _openPlayer(_detectedUrl!, isFile: false),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.download, color: Color(0xFFE50914)),
+                            onPressed: () => _startDownload(_detectedUrl!),
                           ),
                         ],
                       ),
                     ),
                   Expanded(
-                    child: TerminalView(
-                      terminal,
-                      autofocus: true,
-                      backgroundOpacity: 1.0,
-                      textStyle: TerminalStyle(fontSize: _fontSize),
-                    ),
+                    child: _showRawEngine ? _buildEngineView() : _buildOttCatalogueView(),
                   ),
-                  _quickKeys(),
                 ],
               );
             }
 
-            Widget _quickKeys() {
-              final keys = [
-                {'label': '↑', 'seq': '\x1b[A'},
-                {'label': '↓', 'seq': '\x1b[B'},
-                {'label': 'Enter', 'seq': '\r'},
-                {'label': 'Esc', 'seq': '\x1b'},
-                {'label': 'Download', 'seq': 'd'},
-                {'label': 'Quit', 'seq': 'q'},
-              ];
-              return Container(
-                color: const Color(0xFF141418),
-                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: keys.map((k) {
-                    final isAction = k['label'] == 'Enter' || k['label'] == 'Download';
-                    return InkWell(
-                      onTap: () => _sendKey(k['seq']!),
-                      borderRadius: BorderRadius.circular(6),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                        decoration: BoxDecoration(
-                          color: isAction ? const Color(0xFFE50914).withOpacity(0.2) : const Color(0xFF23232A),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(
-                            color: isAction ? const Color(0xFFE50914) : Colors.transparent,
-                            width: 0.8,
+            Widget _buildOttCatalogueView() {
+              final items = _selectedCategory == 'All'
+                  ? _featuredCatalog
+                  : _featuredCatalog.where((e) => e['tag'] == _selectedCategory).toList();
+
+              return ListView(
+                padding: const EdgeInsets.all(14),
+                children: [
+                  Container(
+                    height: 190,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      gradient: const LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [Color(0xFF6B0F1A), Color(0xFF161622), Color(0xFF0C0C10)],
+                      ),
+                    ),
+                    padding: const EdgeInsets.all(18),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFE50914),
+                            borderRadius: BorderRadius.circular(6),
                           ),
+                          child: const Text('FEATURED STREAM', style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
                         ),
-                        child: Text(
-                          k['label']!,
-                          style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500),
+                        const SizedBox(height: 8),
+                        const Text(
+                          'Stream & Download Without Limits',
+                          style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
                         ),
+                        const SizedBox(height: 4),
+                        const Text(
+                          'Use search bar above, switch provider on the right, or open stream in player.',
+                          style: TextStyle(fontSize: 12, color: Colors.white70),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            ElevatedButton.icon(
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: Colors.white,
+                                foregroundColor: Colors.black,
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                              onPressed: () => setState(() => _tabIndex = 1),
+                              icon: const Icon(Icons.play_arrow),
+                              label: const Text('Open Player', style: TextStyle(fontWeight: FontWeight.bold)),
+                            ),
+                            const SizedBox(width: 10),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                side: const BorderSide(color: Colors.white38),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                              onPressed: () => _startDownload(_streamUrlCtrl.text, customTitle: 'Featured_Stream'),
+                              icon: const Icon(Icons.download),
+                              label: const Text('Download'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  const Text('Collections', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 10),
+                  ...items.map((card) {
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF14141B),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Colors.white10),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 64,
+                            height: 84,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(10),
+                              gradient: const LinearGradient(
+                                colors: [Color(0xFFE50914), Color(0xFF2B1117)],
+                              ),
+                            ),
+                            child: const Icon(Icons.movie, color: Colors.white, size: 28),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(card['badge']!, style: const TextStyle(fontSize: 10, color: Color(0xFFFF6B00), fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 2),
+                                Text(card['title']!, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                                const SizedBox(height: 4),
+                                Text(card['desc']!, style: const TextStyle(fontSize: 12, color: Colors.white60)),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            icon: const Icon(Icons.arrow_forward_ios, size: 16, color: Colors.white54),
+                            onPressed: () => _triggerSearch(card['tag']!),
+                          ),
+                        ],
                       ),
                     );
-                  }).toList(),
+                  }),
+                ],
+              );
+            }
+
+            Widget _buildEngineView() {
+              return Column(
+                children: [
+                  Expanded(
+                    child: TerminalView(
+                      terminal,
+                      autofocus: true,
+                      backgroundOpacity: 1.0,
+                      textStyle: const TerminalStyle(fontSize: 9.0),
+                    ),
+                  ),
+                  Container(
+                    color: const Color(0xFF141418),
+                    padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _keyChip('↑', '\x1b[A'),
+                        _keyChip('↓', '\x1b[B'),
+                        _keyChip('Enter', '\r'),
+                        _keyChip('Esc', '\x1b'),
+                        _keyChip('Provider', '\x10'),
+                        _keyChip('DL Key', 'd'),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            }
+
+            Widget _keyChip(String label, String seq) {
+              return InkWell(
+                onTap: () => _sendRaw(seq),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF22222C),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
                 ),
               );
             }
 
-            Widget _buildPlayerTab() {
+            Widget _buildPlayerHubTab() {
               return Padding(
                 padding: const EdgeInsets.all(16),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Text('Stream / Video Link Player', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 12),
+                    const Text('Built-in OTT Player', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 6),
+                    const Text('Direct MP4 / stream link paste karein aur app ke andar chalayein ya download karein.', style: TextStyle(color: Colors.white60, fontSize: 12)),
+                    const SizedBox(height: 16),
                     TextField(
-                      controller: _urlCtrl,
+                      controller: _streamUrlCtrl,
                       decoration: InputDecoration(
-                        hintText: 'Paste MP4 / M3U8 stream URL here...',
+                        hintText: 'https://example.com/video.mp4',
                         filled: true,
-                        fillColor: const Color(0xFF16161C),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                        fillColor: const Color(0xFF16161E),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                        prefixIcon: const Icon(Icons.link),
                       ),
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 14),
                     Row(
                       children: [
                         Expanded(
                           child: ElevatedButton.icon(
                             style: ElevatedButton.styleFrom(
                               backgroundColor: const Color(0xFFE50914),
-                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                             ),
-                            onPressed: () => _openInPlayer(_urlCtrl.text, isFile: false),
-                            icon: const Icon(Icons.play_circle),
-                            label: const Text('Play Video'),
+                            onPressed: () => _openPlayer(_streamUrlCtrl.text, isFile: false),
+                            icon: const Icon(Icons.play_circle_fill),
+                            label: const Text('Play Now'),
                           ),
                         ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 12),
                         Expanded(
-                          child: OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 12)),
-                            onPressed: () => _downloadVideo(_urlCtrl.text),
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF23232E),
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                            ),
+                            onPressed: () => _startDownload(_streamUrlCtrl.text),
                             icon: const Icon(Icons.download),
                             label: const Text('Download'),
                           ),
@@ -520,33 +760,45 @@ jobs:
             }
 
             Widget _buildDownloadsTab() {
+              if (_downloads.isEmpty) {
+                return const Center(
+                  child: Text('Abhi koi download queue mein nahi hai', style: TextStyle(color: Colors.white54)),
+                );
+              }
               return ListView.builder(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.all(14),
                 itemCount: _downloads.length,
-                itemBuilder: (context, i) {
-                  final item = _downloads[i];
+                itemBuilder: (context, idx) {
+                  final item = _downloads[idx];
                   final double prog = (item['progress'] as double?) ?? 0.0;
-                  final bool done = prog >= 1.0;
-                  return Card(
-                    color: const Color(0xFF16161C),
-                    margin: const EdgeInsets.only(bottom: 10),
-                    child: ListTile(
-                      title: Text(item['name'], maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const SizedBox(height: 4),
-                          Text(item['status'], style: const TextStyle(fontSize: 12, color: Colors.white70)),
-                          const SizedBox(height: 6),
-                          LinearProgressIndicator(value: prog, color: const Color(0xFFE50914)),
-                        ],
-                      ),
-                      trailing: done
-                          ? IconButton(
-                              icon: const Icon(Icons.play_arrow, color: Color(0xFFE50914)),
-                              onPressed: () => _openInPlayer(item['path'], isFile: true),
-                            )
-                          : null,
+                  final bool completed = prog >= 1.0;
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF15151D),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: Colors.white10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(item['name'], style: const TextStyle(fontWeight: FontWeight.bold)),
+                            ),
+                            if (completed)
+                              IconButton(
+                                icon: const Icon(Icons.play_circle, color: Color(0xFFE50914)),
+                                onPressed: () => _openPlayer(item['path'], isFile: true, title: item['name']),
+                              ),
+                          ],
+                        ),
+                        Text(item['status'], style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                        const SizedBox(height: 8),
+                        LinearProgressIndicator(value: prog, color: const Color(0xFFE50914)),
+                      ],
                     ),
                   );
                 },
@@ -554,39 +806,47 @@ jobs:
             }
           }
 
-          class BuiltInPlayerScreen extends StatefulWidget {
+          class OttVideoPlayerPage extends StatefulWidget {
             final String source;
             final bool isFile;
-            const BuiltInPlayerScreen({super.key, required this.source, required this.isFile});
+            final String title;
+            const OttVideoPlayerPage({
+              super.key,
+              required this.source,
+              required this.isFile,
+              required this.title,
+            });
 
             @override
-            State<BuiltInPlayerScreen> createState() => _BuiltInPlayerScreenState();
+            State<OttVideoPlayerPage> createState() => _OttVideoPlayerPageState();
           }
 
-          class _BuiltInPlayerScreenState extends State<BuiltInPlayerScreen> {
-            late VideoPlayerController _controller;
-            bool _ready = false;
-            String? _err;
+          class _OttVideoPlayerPageState extends State<OttVideoPlayerPage> {
+            late VideoPlayerController _playerCtrl;
+            bool _initialized = false;
+            String? _errorMsg;
 
             @override
             void initState() {
               super.initState();
-              _controller = widget.isFile
+              _playerCtrl = widget.isFile
                   ? VideoPlayerController.file(File(widget.source))
                   : VideoPlayerController.networkUrl(Uri.parse(widget.source));
-              _controller.initialize().then((_) {
+              _playerCtrl.initialize().then((_) {
                 if (mounted) {
-                  setState(() => _ready = true);
-                  _controller.play();
+                  setState(() => _initialized = true);
+                  _playerCtrl.play();
                 }
-              }).catchError((e) {
-                if (mounted) setState(() => _err = e.toString());
+              }).catchError((err) {
+                if (mounted) {
+                  setState(() => _errorMsg = err.toString());
+                }
               });
             }
 
             @override
             void dispose() {
-              _controller.dispose();
+              _playerCtrl.dispose();
               super.dispose();
             }
 
@@ -594,41 +854,52 @@ jobs:
             Widget build(BuildContext context) {
               return Scaffold(
                 backgroundColor: Colors.black,
-                appBar: AppBar(backgroundColor: Colors.black, title: const Text('MovieBox Player')),
+                appBar: AppBar(
+                  backgroundColor: Colors.black,
+                  title: Text(widget.title, style: const TextStyle(fontSize: 15)),
+                ),
                 body: Center(
-                  child: _err != null
-                      ? Text('Player Error: $_err', style: const TextStyle(color: Colors.red))
-                      : _ready
+                  child: _errorMsg != null
+                      ? Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Text('Playback Error: $_errorMsg', style: const TextStyle(color: Colors.redAccent)),
+                        )
+                      : _initialized
                           ? Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 AspectRatio(
-                                  aspectRatio: _controller.value.aspectRatio,
-                                  child: VideoPlayer(_controller),
+                                  aspectRatio: _playerCtrl.value.aspectRatio,
+                                  child: VideoPlayer(_playerCtrl),
                                 ),
-                                VideoProgressIndicator(_controller, allowScrubbing: true),
+                                const SizedBox(height: 8),
+                                VideoProgressIndicator(
+                                  _playerCtrl,
+                                  allowScrubbing: true,
+                                  colors: const VideoProgressColors(playedColor: Color(0xFFE50914)),
+                                ),
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
                                     IconButton(
-                                      icon: const Icon(Icons.replay_10, color: Colors.white),
-                                      onPressed: () => _controller.seekTo(_controller.value.position - const Duration(seconds: 10)),
+                                      icon: const Icon(Icons.replay_10, color: Colors.white, size: 28),
+                                      onPressed: () => _playerCtrl.seekTo(_playerCtrl.value.position - const Duration(seconds: 10)),
                                     ),
                                     IconButton(
                                       icon: Icon(
-                                        _controller.value.isPlaying ? Icons.pause : Icons.play_arrow,
+                                        _playerCtrl.value.isPlaying ? Icons.pause_circle_filled : Icons.play_circle_fill,
                                         color: const Color(0xFFE50914),
-                                        size: 36,
+                                        size: 44,
                                       ),
                                       onPressed: () {
                                         setState(() {
-                                          _controller.value.isPlaying ? _controller.pause() : _controller.play();
+                                          _playerCtrl.value.isPlaying ? _playerCtrl.pause() : _playerCtrl.play();
                                         });
                                       },
                                     ),
                                     IconButton(
-                                      icon: const Icon(Icons.forward_10, color: Colors.white),
-                                      onPressed: () => _controller.seekTo(_controller.value.position + const Duration(seconds: 10)),
+                                      icon: const Icon(Icons.forward_10, color: Colors.white, size: 28),
+                                      onPressed: () => _playerCtrl.seekTo(_playerCtrl.value.position + const Duration(seconds: 10)),
                                     ),
                                   ],
                                 ),
@@ -639,7 +910,10 @@ jobs:
               );
             }
           }
-          EOF
+          '''
+          with open('lib/main.dart', 'w', encoding='utf-8') as f:
+              f.write(code)
+          PYEOF
 
       - name: Build Split APKs
         run: |
