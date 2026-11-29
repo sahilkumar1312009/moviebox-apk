@@ -43,7 +43,7 @@ jobs:
         run: |
           git clone https://github.com/mesamirh/MovieBox-Tui.git mb_src
           cd mb_src
-          cargo ndk -t arm64-v8a -t armeabi-v7a build --release --bin moviebox-tui || true
+          cargo ndk -t arm64-v8a -t armeabi-v7a build --release --bin moviebox-tui
 
       - name: Create Flutter App Structure
         run: |
@@ -126,6 +126,18 @@ jobs:
             ));
           }
           EOF
+
+      - name: Guard - detect stripped Dart generics
+        run: |
+          if grep -nE '\b(List|Map|Set|Future|Stream|State|Iterable|ValueNotifier)>' lib/ui_app.dart; then
+            echo "::error::Generic type arguments (<...>) were stripped from ui/app_main.dart. Re-save the file without copy-pasting through chat/HTML."
+            exit 1
+          fi
+
+      - name: Analyze Dart code (fast syntax check)
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib/
 
       - name: Build Split APKs
         run: |
