@@ -53,6 +53,72 @@ jobs:
           cp mb_src/target/aarch64-linux-android/release/moviebox-tui android/app/src/main/jniLibs/arm64-v8a/libmoviebox.so
           cp mb_src/target/armv7-linux-androideabi/release/moviebox-tui android/app/src/main/jniLibs/armeabi-v7a/libmoviebox.so
 
+      - name: Build Android player shim (libmbplayer.so)
+        run: |
+          mkdir -p mb_shim
+          cat << 'EOF' > mb_shim/mbplayer.c
+          /* MovieBox player shim.
+           * MovieBox-TUI thinks this is "mpv" (MOVIEBOX_MPV_PATH). Instead of playing,
+           * it writes every argument (one per line) to $MB_PLAY_DIR (or $HOME/.mb_play)
+           * so the Flutter app can play/download the URL with its own player. */
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+          #include <unistd.h>
+          #include <sys/stat.h>
+          #include <sys/types.h>
+
+          int main(int argc, char **argv) {
+            int i;
+            for (i = 1; i < argc; i++) {
+              if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0 ||
+                  strcmp(argv[i], "-version") == 0) {
+                puts("mpv 0.37.0 Copyright (c) 2000-2023 mpv/MPlayer/mplayer2 projects");
+                return 0;
+              }
+            }
+
+            char dir[1024];
+            const char *pd = getenv("MB_PLAY_DIR");
+            if (pd != NULL && pd[0] != '\0') {
+              snprintf(dir, sizeof(dir), "%s", pd);
+            } else {
+              const char *home = getenv("HOME");
+              if (home == NULL || home[0] == '\0') return 2;
+              snprintf(dir, sizeof(dir), "%s/.mb_play", home);
+            }
+            mkdir(dir, 0700);
+
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            char tmp[1300], fin[1300];
+            snprintf(tmp, sizeof(tmp), "%s/.%ld%09ld_%d.tmp", dir, (long)ts.tv_sec, ts.tv_nsec, (int)getpid());
+            snprintf(fin, sizeof(fin), "%s/%ld%09ld_%d.args", dir, (long)ts.tv_sec, ts.tv_nsec, (int)getpid());
+
+            FILE *f = fopen(tmp, "w");
+            if (f == NULL) return 3;
+            for (i = 1; i < argc; i++) fprintf(f, "%s\n", argv[i]);
+            fclose(f);
+            if (rename(tmp, fin) != 0) return 4;
+            return 0;
+          }
+          EOF
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            NDK=$(ls -d "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+          fi
+          BIN=$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin 2>/dev/null | head -n 1)
+          if [ -z "$BIN" ] || [ ! -x "$BIN/aarch64-linux-android21-clang" ]; then
+            echo "::error::Android NDK clang not found (NDK='$NDK')"
+            exit 1
+          fi
+          "$BIN/aarch64-linux-android21-clang" -O2 -fPIE -pie -s -Wl,-z,max-page-size=16384 \
+            -o android/app/src/main/jniLibs/arm64-v8a/libmbplayer.so mb_shim/mbplayer.c
+          "$BIN/armv7a-linux-androideabi21-clang" -O2 -fPIE -pie -s -Wl,-z,max-page-size=16384 \
+            -o android/app/src/main/jniLibs/armeabi-v7a/libmbplayer.so mb_shim/mbplayer.c
+          ls -l android/app/src/main/jniLibs/*/
+
       - name: Add Permissions, Dependencies & MinSDK
         run: |
           flutter pub add xterm flutter_pty path_provider video_player http
